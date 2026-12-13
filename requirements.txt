@@ -1,5 +1,6 @@
-fastapi[standard]
-uvicorn
-hmmlearn
+
+fastapi
+uvicorn[standard]
 numpy
 requests
+hmmlearn
