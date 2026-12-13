@@ -1,5 +1,6 @@
+
 import math
-from typing import Dict, List
+from typing import Dict, List, Tuple
 import numpy as np
 import requests
 from fastapi import FastAPI
@@ -16,40 +17,53 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+HEADERS = {"User-Agent": "Mozilla/5.0 SmartTraderAI/1.0"}
 
-def fetch_from_binance(limit: int = 120) -> List[float]:
-    url = "https://api.binance.com/api/v3/klines"
-    params = {"symbol": "BTCUSDT", "interval": "15m", "limit": limit}
-    resp = requests.get(url, params=params, timeout=15)
+
+def fetch_from_coinbase(limit: int = 120) -> List[float]:
+    url = "https://api.exchange.coinbase.com/products/BTC-USD/candles"
+    params = {"granularity": 900}
+    resp = requests.get(url, params=params, headers=HEADERS, timeout=15)
     resp.raise_for_status()
-    klines = resp.json()
-    return [float(candle[4]) for candle in klines if len(candle) > 4]
+    candles = resp.json()
+    if not isinstance(candles, list):
+        raise ValueError("Format Coinbase inattendu")
+    # Coinbase renvoie [time, low, high, open, close, volume] du plus récent au plus ancien
+    ordered = sorted(candles, key=lambda c: c[0])[-limit:]
+    return [float(c[4]) for c in ordered if len(c) > 4 and float(c[4]) > 0]
 
 
-def fetch_from_cryptocompare(limit: int = 120) -> List[float]:
-    url = "https://min-api.cryptocompare.com/data/v2/histominute"
-    params = {"fsym": "BTC", "tsym": "USD", "aggregate": 15, "limit": limit}
-    resp = requests.get(url, params=params, timeout=15)
+def fetch_from_kraken(limit: int = 120) -> List[float]:
+    url = "https://api.kraken.com/0/public/OHLC"
+    params = {"pair": "XBTUSD", "interval": 15}
+    resp = requests.get(url, params=params, headers=HEADERS, timeout=15)
     resp.raise_for_status()
     payload = resp.json()
-    candles = payload.get("Data", {}).get("Data", [])
-    return [float(c["close"]) for c in candles if float(c.get("close", 0)) > 0]
+    if payload.get("error"):
+        raise ValueError(", ".join(payload["error"]))
+    result = payload.get("result", {})
+    series_key = next((k for k in result.keys() if k != "last"), None)
+    if not series_key:
+        raise ValueError("Serie Kraken introuvable")
+    ordered = result[series_key][-limit:]
+    # Kraken OHLC : [time, open, high, low, close, vwap, volume, count]
+    return [float(c[4]) for c in ordered if len(c) > 4 and float(c[4]) > 0]
 
 
-def fetch_from_coingecko(days: int = 2) -> List[float]:
-    url = "https://api.coingecko.com/api/v3/coins/bitcoin/market_chart"
-    params = {"vs_currency": "usd", "days": days}
-    resp = requests.get(url, params=params, timeout=15)
+def fetch_from_coincap(limit: int = 120) -> List[float]:
+    url = "https://api.coincap.io/v2/assets/bitcoin/history"
+    params = {"interval": "m15"}
+    resp = requests.get(url, params=params, headers=HEADERS, timeout=15)
     resp.raise_for_status()
-    prices = resp.json().get("prices", [])
-    return [float(point[1]) for point in prices if len(point) > 1 and float(point[1]) > 0]
+    points = resp.json().get("data", [])[-limit:]
+    return [float(p["priceUsd"]) for p in points if float(p.get("priceUsd", 0)) > 0]
 
 
-def fetch_btc_returns(limit: int = 120) -> tuple[List[float], str]:
+def fetch_btc_returns(limit: int = 120) -> Tuple[List[float], str]:
     sources = [
-        ("Binance", lambda: fetch_from_binance(limit=limit)),
-        ("CryptoCompare", lambda: fetch_from_cryptocompare(limit=limit)),
-        ("CoinGecko", lambda: fetch_from_coingecko(days=2)),
+        ("Coinbase", lambda: fetch_from_coinbase(limit=limit)),
+        ("Kraken", lambda: fetch_from_kraken(limit=limit)),
+        ("CoinCap", lambda: fetch_from_coincap(limit=limit)),
     ]
     errors = []
 
