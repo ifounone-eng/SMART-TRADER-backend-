@@ -1,3 +1,4 @@
+
 import math
 from typing import Dict, List
 import numpy as np
@@ -20,7 +21,7 @@ app.add_middleware(
 def fetch_btc_returns(limit: int = 120) -> List[float]:
     url = "https://api.binance.com/api/v3/klines"
     params = {"symbol": "BTCUSDT", "interval": "15m", "limit": limit}
-    resp = requests.get(url, params=params, timeout=10)
+    resp = requests.get(url, params=params, timeout=15)
     resp.raise_for_status()
     klines = resp.json()
 
