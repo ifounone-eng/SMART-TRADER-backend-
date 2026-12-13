@@ -1,11 +1,21 @@
 
+import json
 import math
-from typing import Dict, List, Tuple
+import os
+import threading
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Tuple
+
 import numpy as np
 import requests
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from hmmlearn.hmm import GaussianHMM
+from pydantic import BaseModel
+
+STATE_FILE = os.getenv("STATE_FILE", "portfolio_state.json")
+INITIAL_CASH = 1000.0
+STATE_LOCK = threading.Lock()
 
 app = FastAPI(title="SMART TRADER AI Backend")
 
@@ -20,6 +30,59 @@ app.add_middleware(
 HEADERS = {"User-Agent": "Mozilla/5.0 SmartTraderAI/1.0"}
 
 
+class AmountPayload(BaseModel):
+    amount: float
+
+
+class PricePayload(BaseModel):
+    price: float
+
+
+class AutoTradePayload(BaseModel):
+    enabled: bool
+
+
+def default_state() -> Dict[str, Any]:
+    return {
+        "cash": INITIAL_CASH,
+        "btc_amount": 0.0,
+        "avg_buy_price": 0.0,
+        "realized_pnl": 0.0,
+        "validated_amount": 100.0,
+        "auto_trade": False,
+        "history": [],
+        "last_confirmation": "État initial chargé depuis le serveur Render.",
+    }
+
+
+def load_state_unlocked() -> Dict[str, Any]:
+    if not os.path.exists(STATE_FILE):
+        state = default_state()
+        save_state_unlocked(state)
+        return state
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        base = default_state()
+        base.update(data)
+        return base
+    except Exception:
+        state = default_state()
+        save_state_unlocked(state)
+        return state
+
+
+def save_state_unlocked(state: Dict[str, Any]) -> None:
+    tmp_file = f"{STATE_FILE}.tmp"
+    with open(tmp_file, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_file, STATE_FILE)
+
+
+def current_time_str() -> str:
+    return datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+
+
 def fetch_from_coinbase(limit: int = 120) -> List[float]:
     url = "https://api.exchange.coinbase.com/products/BTC-USD/candles"
     params = {"granularity": 900}
@@ -28,7 +91,6 @@ def fetch_from_coinbase(limit: int = 120) -> List[float]:
     candles = resp.json()
     if not isinstance(candles, list):
         raise ValueError("Format Coinbase inattendu")
-    # Coinbase renvoie [time, low, high, open, close, volume] du plus récent au plus ancien
     ordered = sorted(candles, key=lambda c: c[0])[-limit:]
     return [float(c[4]) for c in ordered if len(c) > 4 and float(c[4]) > 0]
 
@@ -46,7 +108,6 @@ def fetch_from_kraken(limit: int = 120) -> List[float]:
     if not series_key:
         raise ValueError("Serie Kraken introuvable")
     ordered = result[series_key][-limit:]
-    # Kraken OHLC : [time, open, high, low, close, vwap, volume, count]
     return [float(c[4]) for c in ordered if len(c) > 4 and float(c[4]) > 0]
 
 
@@ -151,3 +212,123 @@ def get_btc_signal():
             "probabilities": {"up": 33.3, "stable": 33.4, "down": 33.3},
             "summary": f"Repli neutre : {str(exc)}",
         }
+
+
+@app.get("/portfolio")
+def get_portfolio():
+    with STATE_LOCK:
+        return load_state_unlocked()
+
+
+@app.post("/portfolio/validate-amount")
+def validate_amount(payload: AmountPayload):
+    if payload.amount <= 0:
+        raise HTTPException(status_code=400, detail="Le montant doit être strictement positif.")
+    with STATE_LOCK:
+        state = load_state_unlocked()
+        state["validated_amount"] = float(payload.amount)
+        state["last_confirmation"] = (
+            f"Confirmation saisie (sauvegardée) : montant d'achat fixé à {payload.amount:.2f} USDT."
+        )
+        save_state_unlocked(state)
+        return state
+
+
+@app.post("/portfolio/auto-trade")
+def set_auto_trade(payload: AutoTradePayload):
+    with STATE_LOCK:
+        state = load_state_unlocked()
+        state["auto_trade"] = bool(payload.enabled)
+        state["last_confirmation"] = (
+            f"Confirmation mode auto (sauvegardée) : {'ACTIVÉ' if payload.enabled else 'DÉSACTIVÉ'}."
+        )
+        save_state_unlocked(state)
+        return state
+
+
+@app.post("/portfolio/buy")
+def buy_btc(payload: PricePayload):
+    if payload.price <= 0:
+        raise HTTPException(status_code=400, detail="Prix BTC invalide.")
+    with STATE_LOCK:
+        state = load_state_unlocked()
+        amount = float(state.get("validated_amount", 100.0))
+        cash = float(state.get("cash", INITIAL_CASH))
+        if amount <= 0 or amount > cash:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Solde insuffisant ({cash:.2f} USDT disponibles pour {amount:.2f} USDT).",
+            )
+        bought_btc = amount / payload.price
+        prev_btc = float(state.get("btc_amount", 0.0))
+        prev_avg = float(state.get("avg_buy_price", 0.0))
+        new_total_btc = prev_btc + bought_btc
+        new_avg_price = (
+            ((prev_btc * prev_avg) + amount) / new_total_btc if new_total_btc > 0 else payload.price
+        )
+
+        entry = {
+            "id": f"{int(datetime.now(timezone.utc).timestamp() * 1000)}",
+            "time": current_time_str(),
+            "side": "ACHAT",
+            "btc": bought_btc,
+            "usdt": amount,
+            "price": payload.price,
+            "pnl": None,
+        }
+
+        state["cash"] = cash - amount
+        state["btc_amount"] = new_total_btc
+        state["avg_buy_price"] = new_avg_price
+        state["history"] = [entry] + list(state.get("history", []))
+        state["last_confirmation"] = (
+            f"Confirmation ACHAT (enregistré) : +{bought_btc:.6f} BTC pour {amount:.2f} USDT à {payload.price:.2f} USDT."
+        )
+        save_state_unlocked(state)
+        return state
+
+
+@app.post("/portfolio/sell-all")
+def sell_all_btc(payload: PricePayload):
+    if payload.price <= 0:
+        raise HTTPException(status_code=400, detail="Prix BTC invalide.")
+    with STATE_LOCK:
+        state = load_state_unlocked()
+        sold_btc = float(state.get("btc_amount", 0.0))
+        if sold_btc <= 0:
+            raise HTTPException(status_code=400, detail="Aucune position BTC ouverte.")
+        avg_price = float(state.get("avg_buy_price", payload.price))
+        proceeds = sold_btc * payload.price
+        pnl = (payload.price - avg_price) * sold_btc
+
+        entry = {
+            "id": f"{int(datetime.now(timezone.utc).timestamp() * 1000)}",
+            "time": current_time_str(),
+            "side": "VENTE",
+            "btc": sold_btc,
+            "usdt": proceeds,
+            "price": payload.price,
+            "pnl": pnl,
+        }
+
+        state["cash"] = float(state.get("cash", 0.0)) + proceeds
+        state["realized_pnl"] = float(state.get("realized_pnl", 0.0)) + pnl
+        state["btc_amount"] = 0.0
+        state["avg_buy_price"] = 0.0
+        state["history"] = [entry] + list(state.get("history", []))
+        state["last_confirmation"] = (
+            f"Confirmation VENTE (enregistré) : position clôturée pour {proceeds:.2f} USDT (PnL réalisé : {'+' if pnl >= 0 else ''}{pnl:.2f} USDT)."
+        )
+        save_state_unlocked(state)
+        return state
+
+
+@app.post("/portfolio/reset")
+def reset_portfolio():
+    with STATE_LOCK:
+        state = default_state()
+        state["last_confirmation"] = (
+            "Confirmation réinitialisation (enregistré) : portefeuille remis à 1000.00 USDT et historique vidé."
+        )
+        save_state_unlocked(state)
+        return state
