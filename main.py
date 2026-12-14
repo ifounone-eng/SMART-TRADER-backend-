@@ -46,6 +46,9 @@ def default_portfolio() -> Dict[str, Any]:
         "last_worker_run": None,
         "validated_amount": 100.0,
         "auto_trade": False,
+        "sl_tp_enabled": True,
+        "stop_loss_pct": 2.0,
+        "take_profit_pct": 4.0,
         "active_symbol": "BTCUSDT",
         "last_confirmation": f"Portefeuille initialisé (1000.00 USDT) à {now_str}.",
         "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -134,13 +137,20 @@ def fetch_klines_signal(symbol: str) -> Dict[str, Any]:
         clean_symbol = "BTCUSDT"
 
     unit = "ETH" if clean_symbol == "ETHUSDT" else "BTC"
+    coinbase_product = "ETH-USD" if clean_symbol == "ETHUSDT" else "BTC-USD"
+    coingecko_id = "ethereum" if clean_symbol == "ETHUSDT" else "bitcoin"
+
     try:
         url = f"https://api.binance.com/api/v3/klines?symbol={clean_symbol}&interval=15m&limit=25"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}, method="GET")
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+            method="GET",
+        )
         with urllib.request.urlopen(req, timeout=8) as resp:
             klines = json.loads(resp.read().decode("utf-8"))
 
-        closes = [float(k[4]) for k in klines if len(k) > 4]
+        closes = [float(k[4]) for k in klines if isinstance(k, list) and len(k) > 4]
         if len(closes) >= 6:
             last_price = closes[-1]
             prev_price = closes[-2]
@@ -174,12 +184,102 @@ def fetch_klines_signal(symbol: str) -> Dict[str, Any]:
                     "down": down_prob,
                 },
                 "summary": (
-                    f"{unit} ({clean_symbol}) à {last_price:.2f} USDT | "
-                    f"Variation récente : {step_pct:+.2f}% | Tendance 6 bougies : {momentum_pct:+.2f}%."
+                    f"[Binance] {unit} à {last_price:.2f} USDT | "
+                    f"Variation : {step_pct:+.2f}% | Tendance 6 bougies : {momentum_pct:+.2f}%."
                 ),
             }
     except Exception as exc:
-        print(f"[Signal fetch warning for {clean_symbol}] {exc}")
+        print(f"[Binance signal fallback for {clean_symbol}] {exc}")
+
+    try:
+        cb_url = f"https://api.exchange.coinbase.com/products/{coinbase_product}/ticker"
+        req = urllib.request.Request(
+            cb_url,
+            headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            cb_data = json.loads(resp.read().decode("utf-8"))
+
+        price = float(cb_data.get("price", 0.0))
+        open_24h = float(cb_data.get("open_24h", price))
+        if price > 0:
+            change_pct = ((price - open_24h) / open_24h * 100.0) if open_24h > 0 else 0.0
+            if change_pct > 1.0:
+                signal = "ACHAT"
+                up_prob = min(82, max(55, int(round(58 + change_pct * 3))))
+                down_prob = max(8, int(round((100 - up_prob) * 0.35)))
+            elif change_pct < -1.0:
+                signal = "VENTE"
+                down_prob = min(82, max(55, int(round(58 + abs(change_pct) * 3))))
+                up_prob = max(8, int(round((100 - down_prob) * 0.35)))
+            else:
+                signal = "NEUTRE"
+                up_prob = 34
+                down_prob = 31
+
+            stable_prob = max(0, 100 - up_prob - down_prob)
+            confidence = max(up_prob, stable_prob, down_prob)
+            return {
+                "symbol": clean_symbol,
+                "signal": signal,
+                "confidence": confidence,
+                "probabilities": {
+                    "up": up_prob,
+                    "stable": stable_prob,
+                    "down": down_prob,
+                },
+                "summary": (
+                    f"[Coinbase] {unit} à {price:.2f} USDT | Variation 24h : {change_pct:+.2f}%."
+                ),
+            }
+    except Exception as exc:
+        print(f"[Coinbase signal fallback for {clean_symbol}] {exc}")
+
+    try:
+        cg_url = f"https://api.coingecko.com/api/v3/simple/price?ids={coingecko_id}&vs_currencies=usd&include_24hr_change=true"
+        req = urllib.request.Request(
+            cg_url,
+            headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            cg_data = json.loads(resp.read().decode("utf-8"))
+
+        coin_info = cg_data.get(coingecko_id, {})
+        price = float(coin_info.get("usd", 0.0))
+        change_pct = float(coin_info.get("usd_24h_change", 0.0))
+        if price > 0:
+            if change_pct > 1.0:
+                signal = "ACHAT"
+                up_prob = min(82, max(55, int(round(58 + change_pct * 3))))
+                down_prob = max(8, int(round((100 - up_prob) * 0.35)))
+            elif change_pct < -1.0:
+                signal = "VENTE"
+                down_prob = min(82, max(55, int(round(58 + abs(change_pct) * 3))))
+                up_prob = max(8, int(round((100 - down_prob) * 0.35)))
+            else:
+                signal = "NEUTRE"
+                up_prob = 34
+                down_prob = 31
+
+            stable_prob = max(0, 100 - up_prob - down_prob)
+            confidence = max(up_prob, stable_prob, down_prob)
+            return {
+                "symbol": clean_symbol,
+                "signal": signal,
+                "confidence": confidence,
+                "probabilities": {
+                    "up": up_prob,
+                    "stable": stable_prob,
+                    "down": down_prob,
+                },
+                "summary": (
+                    f"[CoinGecko] {unit} à {price:.2f} USD | Variation 24h : {change_pct:+.2f}%."
+                ),
+            }
+    except Exception as exc:
+        print(f"[CoinGecko signal fallback for {clean_symbol}] {exc}")
 
     return {
         "symbol": clean_symbol,
@@ -188,6 +288,54 @@ def fetch_klines_signal(symbol: str) -> Dict[str, Any]:
         "probabilities": {"up": 33, "stable": 34, "down": 33},
         "summary": f"Analyse {unit} ({clean_symbol}) en mode neutre de secours.",
     }
+
+
+def _execute_sell_internal(portfolio: Dict[str, Any], sym: str, price: float, reason: str = "VENTE") -> Dict[str, Any]:
+    unit = "ETH" if sym == "ETHUSDT" else "BTC"
+    if sym == "ETHUSDT":
+        qty = float(portfolio.get("eth_amount", 0.0))
+        avg_price = float(portfolio.get("eth_avg_price", 0.0))
+    else:
+        qty = float(portfolio.get("btc_amount", 0.0))
+        avg_price = float(portfolio.get("btc_avg_price", 0.0))
+
+    if qty <= 0:
+        raise HTTPException(status_code=400, detail=f"Aucune position {unit} ouverte à vendre.")
+
+    proceeds = qty * float(price)
+    cost_basis = qty * avg_price if avg_price > 0 else proceeds
+    pnl = proceeds - cost_basis
+    now_str = datetime.now(timezone.utc).strftime("%H:%M:%S")
+
+    portfolio["cash"] = round(float(portfolio.get("cash", 0.0)) + proceeds, 4)
+    portfolio["realized_pnl"] = round(float(portfolio.get("realized_pnl", 0.0)) + pnl, 4)
+
+    if sym == "ETHUSDT":
+        portfolio["eth_amount"] = 0.0
+        portfolio["eth_avg_price"] = 0.0
+    else:
+        portfolio["btc_amount"] = 0.0
+        portfolio["btc_avg_price"] = 0.0
+        portfolio["avg_buy_price"] = 0.0
+
+    entry = {
+        "id": f"sell_{int(time.time() * 1000)}",
+        "side": reason,
+        "symbol": sym,
+        "unit": unit,
+        "qty": round(qty, 8),
+        "btc": round(qty, 8) if sym == "BTCUSDT" else 0.0,
+        "usdt": round(proceeds, 4),
+        "price": round(float(price), 4),
+        "pnl": round(pnl, 4),
+        "time": now_str,
+    }
+    portfolio["history"].insert(0, entry)
+    portfolio["last_confirmation"] = (
+        f"{reason} {unit} exécutée : {qty:.6f} {unit} pour {proceeds:.2f} USDT (PnL : {pnl:+.2f} USDT)."
+    )
+    save_portfolio(portfolio)
+    return portfolio
 
 
 class SymbolRequest(BaseModel):
@@ -205,6 +353,17 @@ class TradeActionRequest(BaseModel):
 
 class AutoTradeRequest(BaseModel):
     enabled: bool
+
+
+class RiskConfigRequest(BaseModel):
+    sl_tp_enabled: Optional[bool] = None
+    stop_loss_pct: Optional[float] = None
+    take_profit_pct: Optional[float] = None
+
+
+class CheckRiskRequest(BaseModel):
+    symbol: str
+    price: float
 
 
 @app.get("/")
@@ -278,6 +437,64 @@ def validate_amount(payload: AmountRequest) -> Dict[str, Any]:
     return portfolio
 
 
+@app.post("/portfolio/risk-config")
+def update_risk_config(payload: RiskConfigRequest) -> Dict[str, Any]:
+    portfolio = load_portfolio()
+    if payload.sl_tp_enabled is not None:
+        portfolio["sl_tp_enabled"] = bool(payload.sl_tp_enabled)
+    if payload.stop_loss_pct is not None:
+        if payload.stop_loss_pct <= 0 or payload.stop_loss_pct > 90:
+            raise HTTPException(status_code=400, detail="Stop-Loss % doit être entre 0.1 et 90.")
+        portfolio["stop_loss_pct"] = round(float(payload.stop_loss_pct), 2)
+    if payload.take_profit_pct is not None:
+        if payload.take_profit_pct <= 0 or payload.take_profit_pct > 500:
+            raise HTTPException(status_code=400, detail="Take-Profit % doit être entre 0.1 et 500.")
+        portfolio["take_profit_pct"] = round(float(payload.take_profit_pct), 2)
+
+    portfolio["last_confirmation"] = (
+        f"SL/TP {'ACTIF' if portfolio['sl_tp_enabled'] else 'INACTIF'} : "
+        f"SL -{portfolio['stop_loss_pct']:.2f}% | TP +{portfolio['take_profit_pct']:.2f}% (sauvegardé)."
+    )
+    save_portfolio(portfolio)
+    return portfolio
+
+
+@app.post("/portfolio/check-risk")
+def check_risk(payload: CheckRiskRequest) -> Dict[str, Any]:
+    portfolio = load_portfolio()
+    sym = payload.symbol.strip().upper()
+    price = float(payload.price)
+    if sym not in SYMBOLS or price <= 0:
+        return portfolio
+
+    if not portfolio.get("sl_tp_enabled", True):
+        return portfolio
+
+    if sym == "ETHUSDT":
+        qty = float(portfolio.get("eth_amount", 0.0))
+        avg_price = float(portfolio.get("eth_avg_price", 0.0))
+        unit = "ETH"
+    else:
+        qty = float(portfolio.get("btc_amount", 0.0))
+        avg_price = float(portfolio.get("btc_avg_price", 0.0))
+        unit = "BTC"
+
+    if qty <= 0 or avg_price <= 0:
+        return portfolio
+
+    sl_pct = float(portfolio.get("stop_loss_pct", 2.0))
+    tp_pct = float(portfolio.get("take_profit_pct", 4.0))
+    sl_price = avg_price * (1.0 - sl_pct / 100.0)
+    tp_price = avg_price * (1.0 + tp_pct / 100.0)
+
+    if price >= tp_price:
+        return _execute_sell_internal(portfolio, sym, price, reason=f"VENTE TP +{tp_pct:.1f}%")
+    if price <= sl_price:
+        return _execute_sell_internal(portfolio, sym, price, reason=f"VENTE SL -{sl_pct:.1f}%")
+
+    return portfolio
+
+
 @app.post("/portfolio/buy")
 def buy_asset(payload: TradeActionRequest) -> Dict[str, Any]:
     if payload.price <= 0:
@@ -344,52 +561,7 @@ def sell_all_asset(payload: TradeActionRequest) -> Dict[str, Any]:
     sym = (payload.symbol or portfolio.get("active_symbol") or "BTCUSDT").upper()
     if sym not in SYMBOLS:
         sym = "BTCUSDT"
-
-    unit = "ETH" if sym == "ETHUSDT" else "BTC"
-    if sym == "ETHUSDT":
-        qty = float(portfolio.get("eth_amount", 0.0))
-        avg_price = float(portfolio.get("eth_avg_price", 0.0))
-    else:
-        qty = float(portfolio.get("btc_amount", 0.0))
-        avg_price = float(portfolio.get("btc_avg_price", 0.0))
-
-    if qty <= 0:
-        raise HTTPException(status_code=400, detail=f"Aucune position {unit} ouverte à vendre.")
-
-    proceeds = qty * float(payload.price)
-    cost_basis = qty * avg_price if avg_price > 0 else proceeds
-    pnl = proceeds - cost_basis
-    now_str = datetime.now(timezone.utc).strftime("%H:%M:%S")
-
-    portfolio["cash"] = round(float(portfolio.get("cash", 0.0)) + proceeds, 4)
-    portfolio["realized_pnl"] = round(float(portfolio.get("realized_pnl", 0.0)) + pnl, 4)
-
-    if sym == "ETHUSDT":
-        portfolio["eth_amount"] = 0.0
-        portfolio["eth_avg_price"] = 0.0
-    else:
-        portfolio["btc_amount"] = 0.0
-        portfolio["btc_avg_price"] = 0.0
-        portfolio["avg_buy_price"] = 0.0
-
-    entry = {
-        "id": f"sell_{int(time.time() * 1000)}",
-        "side": "VENTE",
-        "symbol": sym,
-        "unit": unit,
-        "qty": round(qty, 8),
-        "btc": round(qty, 8) if sym == "BTCUSDT" else 0.0,
-        "usdt": round(proceeds, 4),
-        "price": round(float(payload.price), 4),
-        "pnl": round(pnl, 4),
-        "time": now_str,
-    }
-    portfolio["history"].insert(0, entry)
-    portfolio["last_confirmation"] = (
-        f"Vente {unit} exécutée : {qty:.6f} {unit} pour {proceeds:.2f} USDT (PnL : {pnl:+.2f} USDT)."
-    )
-    save_portfolio(portfolio)
-    return portfolio
+    return _execute_sell_internal(portfolio, sym, float(payload.price), reason="VENTE")
 
 
 @app.post("/portfolio/auto-trade")
