@@ -366,6 +366,10 @@ class CheckRiskRequest(BaseModel):
     price: float
 
 
+class HistoryDeleteRequest(BaseModel):
+    entry_id: str
+
+
 @app.get("/")
 def root() -> Dict[str, Any]:
     return {
@@ -473,11 +477,9 @@ def check_risk(payload: CheckRiskRequest) -> Dict[str, Any]:
     if sym == "ETHUSDT":
         qty = float(portfolio.get("eth_amount", 0.0))
         avg_price = float(portfolio.get("eth_avg_price", 0.0))
-        unit = "ETH"
     else:
         qty = float(portfolio.get("btc_amount", 0.0))
         avg_price = float(portfolio.get("btc_avg_price", 0.0))
-        unit = "BTC"
 
     if qty <= 0 or avg_price <= 0:
         return portfolio
@@ -562,6 +564,25 @@ def sell_all_asset(payload: TradeActionRequest) -> Dict[str, Any]:
     if sym not in SYMBOLS:
         sym = "BTCUSDT"
     return _execute_sell_internal(portfolio, sym, float(payload.price), reason="VENTE")
+
+
+@app.post("/portfolio/history/delete")
+def delete_history_entry(payload: HistoryDeleteRequest) -> Dict[str, Any]:
+    portfolio = load_portfolio()
+    current_history = portfolio.get("history", [])
+    portfolio["history"] = [item for item in current_history if item.get("id") != payload.entry_id]
+    portfolio["last_confirmation"] = "Ligne d'historique supprimée (sauvegardé)."
+    save_portfolio(portfolio)
+    return portfolio
+
+
+@app.post("/portfolio/history/clear")
+def clear_history() -> Dict[str, Any]:
+    portfolio = load_portfolio()
+    portfolio["history"] = []
+    portfolio["last_confirmation"] = "Historique de sauvegarde effacé (sauvegardé)."
+    save_portfolio(portfolio)
+    return portfolio
 
 
 @app.post("/portfolio/auto-trade")
