@@ -1,4 +1,3 @@
-
 import json
 import os
 import time
@@ -131,6 +130,66 @@ def save_portfolio(portfolio: Dict[str, Any]) -> bool:
         return False
 
 
+def _build_candle_signal(
+    clean_symbol: str,
+    unit: str,
+    source_label: str,
+    closes: List[float],
+) -> Optional[Dict[str, Any]]:
+    if len(closes) < 6:
+        return None
+
+    last_price = closes[-1]
+    prev_price = closes[-2]
+    if last_price <= 0 or prev_price <= 0 or closes[-6] <= 0:
+        return None
+
+    short_ma = sum(closes[-5:]) / 5.0
+    long_ma = sum(closes) / len(closes)
+    ma_diff_pct = ((short_ma - long_ma) / long_ma) * 100.0 if long_ma > 0 else 0.0
+    momentum_pct = ((last_price - closes[-6]) / closes[-6]) * 100.0
+    step_pct = ((last_price - prev_price) / prev_price) * 100.0
+
+    # Score combinant momentum récent et écart de moyennes mobiles
+    score = (momentum_pct * 16.0) + (ma_diff_pct * 24.0)
+
+    if score >= 2.2:
+        signal = "ACHAT"
+        up_prob = min(89, max(56, int(round(56 + min(33.0, score * 1.4)))))
+        down_prob = max(5, int(round((100 - up_prob) * 0.30)))
+    elif score <= -2.2:
+        signal = "VENTE"
+        down_prob = min(89, max(56, int(round(56 + min(33.0, abs(score) * 1.4)))))
+        up_prob = max(5, int(round((100 - down_prob) * 0.30)))
+    else:
+        signal = "NEUTRE"
+        bias = int(round(max(-12.0, min(12.0, score * 3.0))))
+        up_prob = max(18, min(46, 33 + bias))
+        down_prob = max(18, min(46, 33 - bias))
+
+    stable_prob = max(0, 100 - up_prob - down_prob)
+    total = up_prob + stable_prob + down_prob
+    if total != 100:
+        stable_prob = max(0, stable_prob + (100 - total))
+
+    confidence = max(up_prob, stable_prob, down_prob)
+
+    return {
+        "symbol": clean_symbol,
+        "signal": signal,
+        "confidence": confidence,
+        "probabilities": {
+            "up": up_prob,
+            "stable": stable_prob,
+            "down": down_prob,
+        },
+        "summary": (
+            f"[{source_label}] {unit} à {last_price:.2f} USDT | "
+            f"Var. bougie : {step_pct:+.2f}% | Tendance 6 bougies : {momentum_pct:+.2f}%."
+        ),
+    }
+
+
 def fetch_klines_signal(symbol: str) -> Dict[str, Any]:
     clean_symbol = symbol.upper()
     if clean_symbol not in SYMBOLS:
@@ -140,6 +199,7 @@ def fetch_klines_signal(symbol: str) -> Dict[str, Any]:
     coinbase_product = "ETH-USD" if clean_symbol == "ETHUSDT" else "BTC-USD"
     coingecko_id = "ethereum" if clean_symbol == "ETHUSDT" else "bitcoin"
 
+    # 1. Source principale : bougies 15m Binance
     try:
         url = f"https://api.binance.com/api/v3/klines?symbol={clean_symbol}&interval=15m&limit=25"
         req = urllib.request.Request(
@@ -151,72 +211,62 @@ def fetch_klines_signal(symbol: str) -> Dict[str, Any]:
             klines = json.loads(resp.read().decode("utf-8"))
 
         closes = [float(k[4]) for k in klines if isinstance(k, list) and len(k) > 4]
-        if len(closes) >= 6:
-            last_price = closes[-1]
-            prev_price = closes[-2]
-            short_ma = sum(closes[-5:]) / 5.0
-            long_ma = sum(closes) / len(closes)
-            momentum_pct = ((last_price - closes[-6]) / closes[-6]) * 100.0 if closes[-6] > 0 else 0.0
-            step_pct = ((last_price - prev_price) / prev_price) * 100.0 if prev_price > 0 else 0.0
-
-            if short_ma > long_ma * 1.0015 and momentum_pct > 0.15:
-                signal = "ACHAT"
-                up_prob = min(88, max(56, int(round(62 + momentum_pct * 12))))
-                down_prob = max(5, int(round((100 - up_prob) * 0.35)))
-            elif short_ma < long_ma * 0.9985 and momentum_pct < -0.15:
-                signal = "VENTE"
-                down_prob = min(88, max(56, int(round(62 + abs(momentum_pct) * 12))))
-                up_prob = max(5, int(round((100 - down_prob) * 0.35)))
-            else:
-                signal = "NEUTRE"
-                up_prob = 34
-                down_prob = 31
-
-            stable_prob = max(0, 100 - up_prob - down_prob)
-            confidence = max(up_prob, stable_prob, down_prob)
-            return {
-                "symbol": clean_symbol,
-                "signal": signal,
-                "confidence": confidence,
-                "probabilities": {
-                    "up": up_prob,
-                    "stable": stable_prob,
-                    "down": down_prob,
-                },
-                "summary": (
-                    f"[Binance] {unit} à {last_price:.2f} USDT | "
-                    f"Variation : {step_pct:+.2f}% | Tendance 6 bougies : {momentum_pct:+.2f}%."
-                ),
-            }
+        built = _build_candle_signal(clean_symbol, unit, "Binance", closes)
+        if built:
+            return built
     except Exception as exc:
-        print(f"[Binance signal fallback for {clean_symbol}] {exc}")
+        print(f"[Binance klines fallback for {clean_symbol}] {exc}")
 
+    # 2. Repli 1 : bougies 15m Coinbase
     try:
-        cb_url = f"https://api.exchange.coinbase.com/products/{coinbase_product}/ticker"
+        cb_candles_url = (
+            f"https://api.exchange.coinbase.com/products/{coinbase_product}/candles?granularity=900"
+        )
         req = urllib.request.Request(
-            cb_url,
+            cb_candles_url,
             headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
             method="GET",
         )
         with urllib.request.urlopen(req, timeout=8) as resp:
-            cb_data = json.loads(resp.read().decode("utf-8"))
+            raw_candles = json.loads(resp.read().decode("utf-8"))
 
-        price = float(cb_data.get("price", 0.0))
-        open_24h = float(cb_data.get("open_24h", price))
+        valid = [c for c in raw_candles if isinstance(c, list) and len(c) >= 5]
+        valid.sort(key=lambda c: c[0])
+        recent = valid[-25:]
+        closes = [float(c[4]) for c in recent if float(c[4]) > 0]
+        built = _build_candle_signal(clean_symbol, unit, "Coinbase", closes)
+        if built:
+            return built
+    except Exception as exc:
+        print(f"[Coinbase candles fallback for {clean_symbol}] {exc}")
+
+    # 3. Repli 2 : ticker 24h Binance réel
+    try:
+        ticker_url = f"https://api.binance.com/api/v3/ticker/24hr?symbol={clean_symbol}"
+        req = urllib.request.Request(
+            ticker_url,
+            headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            t_data = json.loads(resp.read().decode("utf-8"))
+
+        price = float(t_data.get("lastPrice", 0.0))
+        change_pct = float(t_data.get("priceChangePercent", 0.0))
         if price > 0:
-            change_pct = ((price - open_24h) / open_24h * 100.0) if open_24h > 0 else 0.0
-            if change_pct > 1.0:
+            if change_pct >= 0.8:
                 signal = "ACHAT"
-                up_prob = min(82, max(55, int(round(58 + change_pct * 3))))
-                down_prob = max(8, int(round((100 - up_prob) * 0.35)))
-            elif change_pct < -1.0:
+                up_prob = min(84, max(56, int(round(56 + change_pct * 4))))
+                down_prob = max(6, int(round((100 - up_prob) * 0.30)))
+            elif change_pct <= -0.8:
                 signal = "VENTE"
-                down_prob = min(82, max(55, int(round(58 + abs(change_pct) * 3))))
-                up_prob = max(8, int(round((100 - down_prob) * 0.35)))
+                down_prob = min(84, max(56, int(round(56 + abs(change_pct) * 4))))
+                up_prob = max(6, int(round((100 - down_prob) * 0.30)))
             else:
                 signal = "NEUTRE"
-                up_prob = 34
-                down_prob = 31
+                shift = int(round(max(-10.0, min(10.0, change_pct * 8.0))))
+                up_prob = max(20, min(45, 33 + shift))
+                down_prob = max(20, min(45, 33 - shift))
 
             stable_prob = max(0, 100 - up_prob - down_prob)
             confidence = max(up_prob, stable_prob, down_prob)
@@ -230,14 +280,18 @@ def fetch_klines_signal(symbol: str) -> Dict[str, Any]:
                     "down": down_prob,
                 },
                 "summary": (
-                    f"[Coinbase] {unit} à {price:.2f} USDT | Variation 24h : {change_pct:+.2f}%."
+                    f"[Binance 24h] {unit} à {price:.2f} USDT | Variation 24h : {change_pct:+.2f}%."
                 ),
             }
     except Exception as exc:
-        print(f"[Coinbase signal fallback for {clean_symbol}] {exc}")
+        print(f"[Binance ticker fallback for {clean_symbol}] {exc}")
 
+    # 4. Repli 3 : CoinGecko réel
     try:
-        cg_url = f"https://api.coingecko.com/api/v3/simple/price?ids={coingecko_id}&vs_currencies=usd&include_24hr_change=true"
+        cg_url = (
+            f"https://api.coingecko.com/api/v3/simple/price"
+            f"?ids={coingecko_id}&vs_currencies=usd&include_24hr_change=true"
+        )
         req = urllib.request.Request(
             cg_url,
             headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
@@ -250,18 +304,19 @@ def fetch_klines_signal(symbol: str) -> Dict[str, Any]:
         price = float(coin_info.get("usd", 0.0))
         change_pct = float(coin_info.get("usd_24h_change", 0.0))
         if price > 0:
-            if change_pct > 1.0:
+            if change_pct >= 0.8:
                 signal = "ACHAT"
-                up_prob = min(82, max(55, int(round(58 + change_pct * 3))))
-                down_prob = max(8, int(round((100 - up_prob) * 0.35)))
-            elif change_pct < -1.0:
+                up_prob = min(84, max(56, int(round(56 + change_pct * 4))))
+                down_prob = max(6, int(round((100 - up_prob) * 0.30)))
+            elif change_pct <= -0.8:
                 signal = "VENTE"
-                down_prob = min(82, max(55, int(round(58 + abs(change_pct) * 3))))
-                up_prob = max(8, int(round((100 - down_prob) * 0.35)))
+                down_prob = min(84, max(56, int(round(56 + abs(change_pct) * 4))))
+                up_prob = max(6, int(round((100 - down_prob) * 0.30)))
             else:
                 signal = "NEUTRE"
-                up_prob = 34
-                down_prob = 31
+                shift = int(round(max(-10.0, min(10.0, change_pct * 8.0))))
+                up_prob = max(20, min(45, 33 + shift))
+                down_prob = max(20, min(45, 33 - shift))
 
             stable_prob = max(0, 100 - up_prob - down_prob)
             confidence = max(up_prob, stable_prob, down_prob)
@@ -290,7 +345,9 @@ def fetch_klines_signal(symbol: str) -> Dict[str, Any]:
     }
 
 
-def _execute_sell_internal(portfolio: Dict[str, Any], sym: str, price: float, reason: str = "VENTE") -> Dict[str, Any]:
+def _execute_sell_internal(
+    portfolio: Dict[str, Any], sym: str, price: float, reason: str = "VENTE"
+) -> Dict[str, Any]:
     unit = "ETH" if sym == "ETHUSDT" else "BTC"
     if sym == "ETHUSDT":
         qty = float(portfolio.get("eth_amount", 0.0))
